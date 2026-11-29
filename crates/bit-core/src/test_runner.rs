@@ -147,6 +147,21 @@ thread_local! {
     static CAPTURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+/// PATH for a package's script, as npm runs one: node_modules/.bin of its folder and every folder above it up to the
+/// workspace root (a nested package reaches its parents' tools), then the PATH it was given
+pub fn script_path(root: &Path, dir: &Path) -> Result<std::ffi::OsString> {
+    let mut bins = Vec::new();
+    let mut at = Some(dir);
+    while let Some(d) = at {
+        bins.push(d.join("node_modules").join(".bin"));
+        if d == root || !d.starts_with(root) {
+            break;
+        }
+        at = d.parent();
+    }
+    Ok(std::env::join_paths(bins.into_iter().chain(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default()))?)
+}
+
 /// A tester's run: streamed to the terminal, or kept for `run_captured`.
 fn exec(cmd: &mut Command) -> std::io::Result<std::process::ExitStatus> {
     if CAPTURE.with(|c| c.borrow().is_none()) {
@@ -242,14 +257,9 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
         Runner::Script(script) => {
             let c = &group.components[0];
             let dir = ws.root.join(&c.root_dir);
-            // npm semantics: the package's and the workspace's node_modules/.bin on PATH
-            let path = std::env::join_paths(
-                [dir.join("node_modules").join(".bin"), ws.root.join("node_modules").join(".bin")]
-                    .into_iter()
-                    .chain(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default()),
-            )?;
             let mut cmd = crate::platform::shell(script);
-            exec(cmd.current_dir(&dir).env("PATH", path))?
+            // no terminal input: a tester that watches when it has one (vitest) runs once and exits
+            exec(cmd.current_dir(&dir).env("PATH", script_path(&ws.root, &dir)?).stdin(std::process::Stdio::null()))?
         }
         Runner::EnvTester { env_id, env_version, env_main } => {
             let script = crate::platform::bitx_dir().join("env-tester-run.cjs");

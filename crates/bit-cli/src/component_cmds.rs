@@ -245,6 +245,62 @@ pub fn deps_remove(pattern: &str, packages: &[String], dev: bool, peer: bool, on
     Ok(())
 }
 
+pub fn deps_fix(pattern: Option<&str>, dry_run: bool, prune: bool) -> Result<()> {
+    let st = Style::detect();
+    let ws = workspace()?;
+    let fixed = bit_core::deps_cmd::fix(&ws, pattern, dry_run, prune)?;
+    let skipped: Vec<_> = fixed.iter().filter(|f| f.env_missing.is_some()).collect();
+    let changed: Vec<_> = fixed.iter().filter(|f| !f.changes.is_empty()).collect();
+    let unused: Vec<_> = fixed.iter().filter(|f| !f.unused.is_empty()).collect();
+    for f in &changed {
+        let n = f.changes.len();
+        println!(" {} {}", st.bold(&format!("{}/package.json", f.dir)), st.dim(&format!("· {n} change{}", if n == 1 { "" } else { "s" })));
+        for c in &f.changes {
+            let line = bit_core::workspace::manifest_deps::describe(c);
+            match line.chars().next() {
+                Some('+') => println!("   {}", st.green(&line)),
+                Some('−') => println!("   {}", st.red(&line)),
+                _ => println!("   {}", st.yellow(&line)),
+            }
+        }
+    }
+    if !unused.is_empty() {
+        if !changed.is_empty() {
+            println!();
+        }
+        println!(" {} {}", st.yellow("!"), st.dim("dependencies nothing imports (kept: a polyfill or a CLI may need one) · --prune removes them"));
+        for f in &unused {
+            println!("   {} {}", st.bold(&format!("{}/package.json", f.dir)), st.dim(&f.unused.join(", ")));
+        }
+    }
+    let peers: Vec<_> = fixed.iter().filter(|f| !f.peer_expected.is_empty()).collect();
+    if !peers.is_empty() {
+        println!("\n {} {}", st.yellow("!"), st.dim("dependencies the env expects as peers (kept: moving one changes what your consumers install)"));
+        for f in &peers {
+            println!("   {} {}", st.bold(&format!("{}/package.json", f.dir)), st.dim(&f.peer_expected.join(", ")));
+        }
+    }
+    if !skipped.is_empty() {
+        println!("\n {} {}", st.yellow("!"), st.dim("skipped - their env isn't installed, so its peers and test files aren't known yet:"));
+        for f in &skipped {
+            println!("   {} {}", st.bold(&f.dir), st.dim(f.env_missing.as_deref().unwrap_or("")));
+        }
+        println!("   {} {}", st.dim("next ›"), "bitx install   (then bitx deps fix again)");
+    }
+    if changed.is_empty() {
+        if unused.is_empty() && skipped.is_empty() && peers.is_empty() {
+            println!(" {} {}", st.green("✓"), st.dim("package.json dependencies match the imports and envs - nothing to fix"));
+        }
+        return Ok(());
+    }
+    if dry_run {
+        println!("\n {} {}", st.dim("·"), st.dim("nothing written (--dry-run) · bitx deps fix writes them"));
+    } else {
+        println!("\n {} {}", st.dim("next ›"), "bitx install   (installs what changed)");
+    }
+    Ok(())
+}
+
 pub fn deps_reset(pattern: &str, eject: bool) -> Result<()> {
     let st = Style::detect();
     let ws = workspace()?;

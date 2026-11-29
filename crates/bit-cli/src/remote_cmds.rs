@@ -945,7 +945,13 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         println!("   {} {}", label(if packages.is_empty() { "packages" } else { "" }), cleanup.join(" · "));
     }
     for a in &r.added {
-        println!("   {} {} {a}", label("added"), st.green("+"));
+        // a manifest dependency change carries its own sign (`+ react … (peer)`, `− lodash`, `~ clsx a → b`)
+        match a.chars().next() {
+            Some('+') => println!("   {} {}", label("package.json"), st.green(a)),
+            Some('−') => println!("   {} {}", label("package.json"), st.red(a)),
+            Some('~') => println!("   {} {}", label("package.json"), st.yellow(a)),
+            _ => println!("   {} {} {a}", label("added"), st.green("+")),
+        }
     }
     if !r.undeclared.is_empty() {
         let n = r.undeclared.len();
@@ -2084,8 +2090,45 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             println!("   {} {:<16} {}", if ok { st.green("✓") } else { st.red("✖") }, c.crate_name, st.dim(&format!("cargo build · {:.1}s", t.elapsed().as_secs_f64())));
         }
     }
+    // manifest mode: a package with its own build script builds with it, as its repo does (then its own test script,
+    // unless --skip-tests); the rest through their envs
+    let (scripted, js): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = if ws.is_manifest_mode() {
+        js.into_iter().partition(|e| bit_core::package_script::script(&ws.root.join(e.root_dir()), "build").is_some())
+    } else {
+        (Vec::new(), js)
+    };
+    if !scripted.is_empty() {
+        let n = scripted.len();
+        println!(" {} {}  {}", st.bold("bitx build"), st.dim("·"), st.dim(&format!("{n} package{} with its own build script, run as npm runs it", if n == 1 { "" } else { "s" })));
+        let dirs: Vec<PathBuf> = scripted.iter().map(|e| ws.root.join(e.root_dir())).collect();
+        for dir in bit_core::package_script::dependency_order(&dirs) {
+            let rel = dir.strip_prefix(&ws.root).unwrap_or(&dir).display().to_string();
+            let rel = if rel.is_empty() { ".".to_string() } else { rel };
+            let mut steps = vec!["build"];
+            if !skip_tests && bit_core::package_script::script(&dir, "test").is_some() {
+                steps.push("test");
+            }
+            for step in steps {
+                let prog = crate::progress_view::Progress::start(&format!("{rel} · {step}"));
+                let r = bit_core::package_script::run(&ws.root, &dir, step)?;
+                prog.finish();
+                let line = bit_core::package_script::script(&dir, step).unwrap_or_default();
+                println!("   {} {:<32} {}", if r.ok { st.green("✓") } else { st.red("✖") }, rel, st.dim(&format!("{step}: {line} · {:.1}s", r.took.as_secs_f64())));
+                if !r.ok {
+                    let lines: Vec<&str> = r.output.lines().collect();
+                    for l in &lines[lines.len().saturating_sub(30)..] {
+                        println!("     {}", st.dim(l));
+                    }
+                    if !(loose && step == "test") {
+                        failed += 1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
     if !js.is_empty() {
-        if crates.is_empty() {
+        if crates.is_empty() && scripted.is_empty() {
             println!(" {} {}  {}", st.bold("bitx build"), st.dim("·"), st.dim(&format!("{} component{}, each built on its own, as CI and Ripple build them · output in {}/", selected.len(), if selected.len() == 1 { "" } else { "s" }, out.strip_prefix(&ws.root).unwrap_or(&out).display())));
         }
         let ids: Vec<bit_core::models::ComponentId> = js.iter().map(|e| e.id()).collect();
@@ -2140,7 +2183,7 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             println!(" {}", st.dim(&format!("the tasks' full output: {}", bit_core::build_pipeline::output_log().display())));
             anyhow::bail!("{}", bit_core::local_build::condense_for_terminal(&msg));
         }
-        if crates.is_empty() {
+        if crates.is_empty() && scripted.is_empty() {
             if !compact {
                 println!(" {} {}", st.green("✓"), summary);
             }
@@ -2149,7 +2192,7 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
     }
     println!(" {} {}", if failed == 0 { st.green("✓") } else { st.red("✖") }, st.dim(&crate::progress_view::duration(started.elapsed())));
     if failed > 0 {
-        anyhow::bail!("{failed} component(s) failed to build on their own");
+        anyhow::bail!("{failed} component(s) failed to build");
     }
     Ok(())
 }

@@ -5,6 +5,7 @@ pub mod files;
 pub mod init;
 pub mod jsonc;
 pub mod manifest;
+pub mod manifest_deps;
 pub mod manifest_version;
 pub mod stat_cache;
 

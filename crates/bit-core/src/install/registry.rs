@@ -357,6 +357,16 @@ impl Downloader {
             }
             r => r,
         };
+        // a tarball not at the conventional name: the registry keeps a version's key normalized but its file as
+        // published (esprima-fb's `3001.1.0-dev-harmony-fb` is `esprima-fb-3001.0001.0000-dev-harmony-fb.tgz`) -
+        // the packument's dist.tarball says where, on the same registry
+        let first = match first {
+            Err(e) if not_found(&e) => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != regs.tarball_url(name, version)) {
+                Some(url) => self.fetch_from(regs, store, &registry, &url, integrity).map_err(|t| anyhow!("{e:#}; {url}: {t:#}")),
+                None => Err(e),
+            },
+            r => r,
+        };
         match first {
             Ok(n) => Ok((n, None)),
             // a recorded integrity no registry serves (recorded from a mirror): the registry's published
@@ -379,6 +389,14 @@ impl Downloader {
             }
             Err(e) => Err(e),
         }
+    }
+
+/// A version's `dist.tarball` from its packument, when it's on `registry` itself (never another host: the token
+    /// sent is that registry's)
+    fn dist_tarball(&self, regs: &Registries, registry: &str, name: &str, version: &str) -> Option<String> {
+        let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
+        let v = self.get_json(regs, registry, &url).ok()?;
+        v["versions"][version]["dist"]["tarball"].as_str().filter(|t| t.starts_with(registry)).map(String::from)
     }
 
     fn fetch_from(&self, regs: &Registries, store: &Store, registry: &str, url: &str, integrity: &str) -> Result<usize> {

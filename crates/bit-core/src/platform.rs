@@ -230,6 +230,15 @@ pub fn link_bin(target: &Path, bin_dir: &Path, cmd: &str) -> Result<()> {
     #[cfg(unix)]
     {
         link_dir_or_file_rel(target, &bin_dir.join(cmd))?;
+        // the bin runs through the link: its file executable, as npm and pnpm make it (a package published without the
+        // mode - tsdx's dist/index.js is 644 in its tarball - is otherwise "Permission denied")
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(target) {
+            let mode = meta.permissions().mode();
+            if meta.is_file() && mode & 0o111 != 0o111 {
+                let _ = fs::set_permissions(target, fs::Permissions::from_mode(mode | 0o111));
+            }
+        }
     }
     #[cfg(windows)]
     {

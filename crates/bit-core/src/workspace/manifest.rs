@@ -388,7 +388,7 @@ const BUILD_SUBDIRS: &[&str] = &["esm", "cjs", "es", "mjs", "module", "types", "
 /// `src/lit-html.ts`, `index.d.ts` → `index.js`); else the conventional `src/index.*` / `index.*`. None when nothing
 /// exists - never a made-up path, so a missing entry is reported rather than read as an empty API.
 pub(crate) fn npm_main_file(dir: &Path, pj: &Value, package: Option<&str>) -> Option<String> {
-    let exists = |rel: &str| dir.join(rel).is_file();
+    let exists = |rel: &str| file_exists_exact(dir, rel);
     let is_decl = |p: &str| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts");
     let ext_of = |p: &str| p.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
     let in_build = |p: &str| p.split('/').next().is_some_and(|first| BUILD_DIRS.contains(&first));
@@ -456,6 +456,28 @@ pub(crate) fn npm_main_file(dir: &Path, pj: &Value, package: Option<&str>) -> Op
     from_exports.into_iter().chain(fields).chain(env_specific).find(|s| is_decl(s) && exists(s))
 }
 
+/// `rel` is a file under `dir` with exactly that name's case - a case-insensitive disk (macOS, Windows) also opens
+/// `src/formik.tsx` for `src/Formik.tsx`, a name the component's file list doesn't have
+fn file_exists_exact(dir: &Path, rel: &str) -> bool {
+    let p = dir.join(rel);
+    if !p.is_file() {
+        return false;
+    }
+    let mut at = dir.to_path_buf();
+    for seg in rel.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if seg == ".." {
+            at.push(seg);
+            continue;
+        }
+        let found = std::fs::read_dir(&at).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_str() == Some(seg)));
+        if !found {
+            return false;
+        }
+        at.push(seg);
+    }
+    true
+}
+
 /// A package's other public entry points: each `exports` subpath but `.` (`./v4`, `./addDays`, `./locale/en-US`)
 /// with the source file it stands for, resolved like the main entry (what a default consumer gets first, runtime
 /// builds last, build output mapped back to source) - no conventional fallback: a subpath whose source can't be found
@@ -465,7 +487,7 @@ pub(crate) fn npm_subpath_entries(dir: &Path, pj: &Value) -> Vec<(String, String
     if !map.keys().any(|k| k.starts_with('.')) {
         return Vec::new();
     }
-    let exists = |rel: &str| dir.join(rel).is_file();
+    let exists = |rel: &str| file_exists_exact(dir, rel);
     let is_decl = |p: &str| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts");
     let ext_of = |p: &str| p.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
     let in_build = |p: &str| p.split('/').next().is_some_and(|first| BUILD_DIRS.contains(&first));

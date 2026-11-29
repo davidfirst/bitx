@@ -1445,6 +1445,8 @@ enum Cmd {
         verbose: bool,
     },
     /// Build each component on its own, the way CI builds it, into the build directory
+    ///
+    /// Manifest mode: a package with its own build script builds with it (and its test script), as npm runs them.
     Build {
         /// components to build (default: the new and modified ones, their dependents and dependencies)
         ids: Vec<String>,
@@ -2022,6 +2024,20 @@ enum DepsCmd {
         dev: bool,
         #[arg(short, long)]
         peer: bool,
+    },
+    /// Manifest mode: bring components' package.json dependencies to what their imports and envs say - missing ones
+    /// added, misplaced ones moved (the env's peers, test-only imports as dev), versions aligned; unused runtime
+    /// dependencies listed (removed with --prune)
+    Fix {
+        /// components to fix (ids, names or patterns); all when omitted
+        pattern: Option<String>,
+        /// show the changes without writing them
+        #[arg(long)]
+        dry_run: bool,
+        /// also remove the runtime dependencies nothing imports (devDependencies are never removed: scripts and config
+        /// files use tooling the code doesn't import)
+        #[arg(long)]
+        prune: bool,
     },
     /// Reset components' dependency policy to the defaults
     Reset { pattern: String },
@@ -2763,6 +2779,7 @@ impl Cli {
                 DepsCmd::Set { pattern, packages, dev, peer, optional } => crate::component_cmds::deps_set(&pattern, &packages, dev, peer, optional),
                 DepsCmd::Remove { pattern, packages, dev, peer } => crate::component_cmds::deps_remove(&pattern, &packages, dev, peer, false),
                 DepsCmd::Unset { pattern, packages, dev, peer } => crate::component_cmds::deps_remove(&pattern, &packages, dev, peer, true),
+                DepsCmd::Fix { pattern, dry_run, prune } => crate::component_cmds::deps_fix(pattern.as_deref(), dry_run, prune),
                 DepsCmd::Reset { pattern } => crate::component_cmds::deps_reset(&pattern, false),
                 DepsCmd::Eject { pattern } => crate::component_cmds::deps_reset(&pattern, true),
                 DepsCmd::SetPeer { id, range } => crate::component_cmds::deps_peer(&id, range.as_deref(), false),

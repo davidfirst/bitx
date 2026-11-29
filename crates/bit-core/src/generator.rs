@@ -289,8 +289,7 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
             let added = crate::add::add(ws, &crate::add::AddOptions { paths: vec![dir.clone()], cwd: ws.root.clone(), id: Some(id.name.clone()), main, scope: Some(id.scope.clone()), ..Default::default() })?;
             let root_dir = added.first().map(|a| a.root_dir.clone()).unwrap_or_else(|| dir.clone());
             // manifest mode: components are packages, so it gets its own package.json (its package name, main
-            // file, its name when the directory doesn't say it, what the template depends on) - install adds
-            // the versions of what it imports
+            // file, its name when the directory doesn't say it) - install writes its dependencies
             if ws.is_manifest_mode() && !base.join("package.json").exists() {
                 let mut pj = Map::new();
                 pj.insert("name".into(), crate::deps::detect::component_package_name(id).into());
@@ -303,19 +302,8 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
                 if crate::workspace::manifest::package_to_id(&pkg, ws_default.as_deref()) != Some((id.scope.clone(), id.name.clone())) {
                     pj.insert("bit".into(), json!({ "name": id.name, "scope": id.scope }));
                 }
-                let deps: Map<String, Value> = tpl["dependencies"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|d| d.as_str())
-                    .map(|d| match d.rsplit_once('@').filter(|(n, _)| !n.is_empty()) {
-                        Some((n, v)) => (n.to_string(), Value::String(v.to_string())),
-                        None => (d.to_string(), Value::String("*".into())),
-                    })
-                    .collect();
-                if !deps.is_empty() {
-                    pj.insert("dependencies".into(), Value::Object(deps));
-                }
+                // (no dependency fields: the install that follows writes them from what the files import and what
+                // the env says - React the env's peer, a test library a dev dependency; see manifest_deps)
                 std::fs::write(base.join("package.json"), format!("{}\n", serde_json::to_string_pretty(&Value::Object(pj))?))?;
             }
 

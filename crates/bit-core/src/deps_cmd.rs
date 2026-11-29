@@ -558,3 +558,114 @@ pub fn set_allow_scripts(ws: &Workspace, allow: &[String], disallow: &[String]) 
     std::fs::write(&path, src)?;
     Ok(n)
 }
+
+/// `bitx deps fix` (manifest mode): each matching component's package.json brought to what its imports and its env say
+/// (see `workspace::manifest_deps::fix`) - what's missing added, a dependency in the wrong field moved (React the env's
+/// peer, a test-only import a dev dependency), versions set to the env's / workspace's, what nothing imports removed.
+/// An entry whose range already allows the computed version keeps its own spelling (`^2.1.1` isn't rewritten to
+/// `2.1.1`); workspace packages, `@types/*` and the `bit` field's entries are never removed. `dry_run`: nothing
+/// written. The changes, per component root dir.
+/// One component's `bitx deps fix`
+pub struct FixReport {
+    /// its root dir
+    pub dir: String,
+    pub changes: Vec<crate::workspace::manifest_deps::Change>,
+    /// runtime dependencies nothing imports, kept (no --prune)
+    pub unused: Vec<String>,
+    /// regular dependencies its env expects as peers, kept
+    pub peer_expected: Vec<String>,
+    /// its env, when that isn't installed: skipped (its peers and dev-file patterns aren't known)
+    pub env_missing: Option<String>,
+}
+
+pub fn fix(ws: &Workspace, pattern: Option<&str>, dry_run: bool, prune: bool) -> Result<Vec<FixReport>> {
+    use crate::workspace::manifest_deps as md;
+    if !ws.is_manifest_mode() {
+        bail!("`bitx deps fix` is for manifest mode: a .bitmap workspace's dependencies are computed from its imports and envs, never written into package.json files");
+    }
+    let bitmap = ws.bitmap()?;
+    let only: Option<Vec<ComponentId>> = match pattern {
+        Some(p) => Some(crate::deprecation::matching_any(ws, &bitmap.entries, p)?),
+        None => None,
+    };
+    let ws_packages: std::collections::HashSet<String> = bitmap.entries.iter().map(|e| crate::deps::detect::component_package_name(&e.id())).collect();
+    let report = crate::status::status_derived_deps(ws)?;
+    // `now` (what the package.json says) already fits `computed`: an exact computed version `now`'s range allows, or a
+    // computed range (the env's) that allows the lowest version `now` asks for (`^16.3.3` within `^16.0.0`)
+    let fits = |now: &str, computed: &str| {
+        let range_allows = |range: &str, version: &str| crate::install::range::Range::parse(range).zip(crate::semver::Semver::parse(version)).is_some_and(|(r, v)| r.satisfies(&v));
+        let lowest = now.trim_start_matches(['^', '~', '=', 'v', ' ']).trim_start_matches(">=").trim();
+        range_allows(now, computed) || range_allows(now, computed.trim_start_matches('^')) || range_allows(computed, lowest)
+    };
+    // the breaking part of a range's lowest version: its major, or `0.minor` below 1 (`^0.32` → `^0.33` breaks)
+    let breaking = |range: &str| {
+        let v = range.trim_start_matches(['^', '~', '=', 'v', ' ']).trim_start_matches(">=").trim();
+        let mut parts = v.split('.').map(|p| p.parse::<u64>().ok());
+        match (parts.next().flatten(), parts.next().flatten()) {
+            (Some(0), minor) => Some((0, minor)),
+            (Some(major), _) => Some((major, None)),
+            _ => None,
+        }
+    };
+    // a component other components import, or nothing says is an app: a library (its peers are its consumers')
+    let mut dependents: std::collections::HashMap<&ComponentId, usize> = std::collections::HashMap::new();
+    for c in &report.components {
+        for d in c.fs_component_deps.iter().filter(|d| **d != c.id) {
+            *dependents.entry(d).or_default() += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for st in &report.components {
+        if only.as_ref().is_some_and(|o| !o.contains(&st.id)) {
+            continue;
+        }
+        let Some(e) = bitmap.entries.iter().find(|e| e.id() == st.id) else { continue };
+        if crate::install::env_unknown(ws, st, &|bare| bitmap.entries.iter().any(|e| e.id().to_string() == bare)) {
+            let env = st.env_not_loaded.clone().or_else(|| st.issues.env.clone()).unwrap_or_default();
+            out.push(FixReport { dir: e.root_dir().to_string(), changes: Vec::new(), unused: Vec::new(), peer_expected: Vec::new(), env_missing: Some(env) });
+            continue;
+        }
+        let pj_path = ws.root.join(e.root_dir()).join("package.json");
+        let Some(pj) = std::fs::read(&pj_path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+        let declared = |name: &str| md::FIELDS.iter().chain(["optionalDependencies"].iter()).find_map(|f| pj[*f][name].as_str().map(String::from));
+        // an import with no version of its own (no env or workspace policy for it): the one the package.json has
+        let mut wanted = md::wanted(&st.issues.ordered.packages, &st.issues.ordered.imported, &st.issues.ordered.imported_runtime, &|n| declared(n));
+        let kind = crate::units::detect_kind(&ws.root.join(e.root_dir()), e.root_dir(), dependents.get(&st.id).copied().unwrap_or(0)).kind;
+        // published: a library not marked private - where a dependency's field matters to whoever installs it (an
+        // app's or a private package's dependencies and devDependencies all install the same: nothing moves there)
+        let library = !matches!(kind, Some(crate::units::APP) | Some(crate::units::SERVICE)) && pj["private"].as_bool() != Some(true);
+        // an entry staying in its field keeps its spelling when it already fits - and a peer its own range (the
+        // library's promise to its consumers); one moving to another field takes the computed value (the env's peer
+        // range, not the version it had as a regular dependency)
+        let declared_in = |name: &str, field: &str| pj[field][name].as_str().map(String::from);
+        for (field, name, version) in wanted.iter_mut() {
+            if *field == "peerDependencies" && !library {
+                *field = "dependencies";
+            }
+            if let Some(now) = declared_in(name, field) {
+                // the user's own policy (workspace config, the `bit` field) is applied as it is; the env's or an
+                // installed version only within the declared major - a fix never makes a breaking upgrade
+                let own_policy = st.issues.ordered.packages.iter().any(|p| p.name == *name && p.source == "config");
+                let crosses_major = breaking(&now).zip(breaking(version)).is_some_and(|(a, b)| a != b);
+                // a spec that isn't a version range (`catalog:`, `workspace:*`, `npm:`, `file:`, a git url, a tag) is the
+                // user's way of pointing at a version: kept
+                let not_a_range = crate::install::range::Range::parse(&now).is_none();
+                if now != *version && (not_a_range || *field == "peerDependencies" || fits(&now, version) || (crosses_major && !own_policy)) {
+                    *version = now;
+                }
+            }
+        }
+        md::without_ancestor_provided(&mut wanted, &pj, &md::ancestor_package_jsons(&ws.root, &ws.root.join(e.root_dir())));
+        let bit_field = |name: &str| md::FIELDS.iter().any(|f| pj["bit"][*f].get(name).is_some());
+        let keep = |name: &str| ws_packages.contains(name) || name.starts_with("@types/") || bit_field(name);
+        let f = md::fix(&pj, &wanted, &keep, prune, library);
+        if f.changes.is_empty() && f.unused.is_empty() && f.peer_expected.is_empty() {
+            continue;
+        }
+        if !dry_run && !f.changes.is_empty() {
+            std::fs::write(&pj_path, format!("{}\n", crate::json::stringify_indent(&f.package_json, 2)?))?;
+        }
+        out.push(FixReport { dir: e.root_dir().to_string(), changes: f.changes, unused: f.unused, peer_expected: f.peer_expected, env_missing: None });
+    }
+    Ok(out)
+}

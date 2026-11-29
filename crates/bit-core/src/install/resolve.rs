@@ -223,9 +223,13 @@ pub fn resolve(
                     continue;
                 };
                 let fresh_cutoff = cutoff_for(&name, &range);
+                // the exact version a repo's own lockfile resolved this very range to (`name@range` keys: yarn.lock's,
+                // package-lock.json's), then the versions kept by name
                 let preferred = prefer
-                    .get(&name)
-                    .and_then(|vs| Range::parse(&range)?.max_satisfying(vs.iter().map(String::as_str)).map(String::from))
+                    .get(&format!("{name}@{range}"))
+                    .and_then(|vs| vs.first().cloned())
+                    .filter(|v| Range::parse(&range).zip(crate::semver::Semver::parse(v)).is_some_and(|(r, s)| r.satisfies(&s)))
+                    .or_else(|| prefer.get(&name).and_then(|vs| Range::parse(&range)?.max_satisfying(vs.iter().map(String::as_str)).map(String::from)))
                     .filter(|v| !meta["versions"][v.as_str()].is_null());
                 let version = match preferred.clone().or_else(|| pick(meta, &range, fresh_cutoff)) {
                     Some(v) => {
